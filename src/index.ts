@@ -39,6 +39,7 @@ import {
   type BinaryDownload,
   type ToolPlatform,
 } from "@vibecontrols/plugin-sdk/install";
+import { sanitizeSessionEnvironment } from "./env-security.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -634,6 +635,12 @@ class ZellijSessionProvider implements SessionProvider {
   /** In-memory map of ttyd port assignments keyed by session ID. */
   private ttydPorts: Map<string, number> = new Map();
 
+  /**
+   * In-memory-only sanitized environment per session.
+   * Never persisted to disk, logged, or returned in session metadata/responses.
+   */
+  private sessionEnvs: Map<string, Record<string, string>> = new Map();
+
   // -----------------------------------------------------------------------
   // Lifecycle
   // -----------------------------------------------------------------------
@@ -695,6 +702,7 @@ class ZellijSessionProvider implements SessionProvider {
       await this.persistTerminals();
       this.ttydPids.clear();
       this.ttydPorts.clear();
+      this.sessionEnvs.clear();
       return;
     }
 
@@ -704,6 +712,7 @@ class ZellijSessionProvider implements SessionProvider {
       stopPromises.push(this.stopTerminal(sessionId));
     }
     await Promise.allSettled(stopPromises);
+    this.sessionEnvs.clear();
     try {
       await this.terminalsStore?.delete();
     } catch {
@@ -742,6 +751,7 @@ class ZellijSessionProvider implements SessionProvider {
     await Promise.allSettled(killPromises);
     this.ttydPids.clear();
     this.ttydPorts.clear();
+    this.sessionEnvs.clear();
     if (ttydCount > 0) {
       reaped.push(`${ttydCount} ttyd terminal-server process(es)`);
     }
@@ -789,6 +799,8 @@ class ZellijSessionProvider implements SessionProvider {
   // -----------------------------------------------------------------------
 
   async create(config: SessionConfig): Promise<SessionInfo> {
+    const sanitizedEnv = sanitizeSessionEnvironment(config.environment);
+
     // Attach-or-error on explicit externalName.
     if (config.externalName) {
       const target = config.externalName;
@@ -803,7 +815,11 @@ class ZellijSessionProvider implements SessionProvider {
         this.log.info("create(): attaching to existing zellij session", {
           target,
         });
-        return this.adopt(target, config.name);
+        const adopted = await this.adopt(target, config.name);
+        if (sanitizedEnv) {
+          this.sessionEnvs.set(adopted.id, sanitizedEnv);
+        }
+        return adopted;
       }
       throw new Error(
         `No zellij session named "${target}" — drop externalName to create a new one`,
@@ -814,6 +830,10 @@ class ZellijSessionProvider implements SessionProvider {
     const zellijSessionName = `vibe-${id.substring(0, 8)}`;
     const now = nowISO();
 
+    if (sanitizedEnv) {
+      this.sessionEnvs.set(id, sanitizedEnv);
+    }
+
     this.log.info("Creating zellij session", {
       id,
       name: config.name,
@@ -823,6 +843,12 @@ class ZellijSessionProvider implements SessionProvider {
     // Spawn zellij session headlessly using `script` to provide a PTY.
     // Zellij requires a PTY to start; `script` provides one in headless mode.
     // Invoked directly via argv array with stdio ignored — never via `sh -c`.
+    // Session environment is passed strictly through OS process `env` so
+    // secret values never appear on argv, in scrollback, or in shell history.
+    const zellijEnv: Record<string, string | undefined> = {
+      ...process.env,
+      ...(sanitizedEnv ?? {}),
+    };
     try {
       const zellijCmd = await ensureZellijBinary(this.log);
       const spawnArgs = buildZellijSpawnArgs(
@@ -834,8 +860,11 @@ class ZellijSessionProvider implements SessionProvider {
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
+        cwd: config.workingDirectory || undefined,
+        env: zellijEnv as Record<string, string>,
       });
     } catch (err) {
+      this.sessionEnvs.delete(id);
       this.log.error("Failed to spawn zellij session", {
         id,
         error: String(err),
@@ -853,6 +882,7 @@ class ZellijSessionProvider implements SessionProvider {
       // Retry once with a shorter wait
       await sleep(2000);
       if (!zellijSessionExists(zellijSessionName)) {
+        this.sessionEnvs.delete(id);
         throw new Error(
           `Zellij session '${zellijSessionName}' was not created — ` +
             "zellij may not be running or the session failed to start",
@@ -868,20 +898,6 @@ class ZellijSessionProvider implements SessionProvider {
         `cd '${escaped}'`,
       ]);
       zellijActionExecSilent(zellijSessionName, ["write", "10"]); // Enter
-      await sleep(200);
-    }
-
-    // Apply environment variables by sending export commands
-    if (config.environment) {
-      for (const [key, value] of Object.entries(config.environment)) {
-        const escaped = value.replace(/'/g, "'\\''");
-        zellijActionExecSilent(zellijSessionName, [
-          "write-chars",
-          `export ${key}='${escaped}'`,
-        ]);
-        zellijActionExecSilent(zellijSessionName, ["write", "10"]); // Enter
-      }
-      // Small delay for environment to settle
       await sleep(200);
     }
 
@@ -922,6 +938,7 @@ class ZellijSessionProvider implements SessionProvider {
   }
 
   async terminate(sessionId: string): Promise<void> {
+    this.sessionEnvs.delete(sessionId);
     const session = await this.getInfo(sessionId);
     if (!session) {
       this.log.warn("Terminate called for unknown session", { sessionId });
@@ -1233,6 +1250,13 @@ class ZellijSessionProvider implements SessionProvider {
     for (const vars of Object.values(otherProviderVars)) {
       for (const v of vars) {
         if (v in ttydEnv) delete ttydEnv[v];
+      }
+    }
+
+    const sessionEnv = this.sessionEnvs.get(sessionId);
+    if (sessionEnv) {
+      for (const [k, v] of Object.entries(sessionEnv)) {
+        ttydEnv[k] = v;
       }
     }
 
